@@ -1,23 +1,117 @@
-# Async TCP Chat Engine
+# Async-TCP-Chat-Engine
 
-A Rust project focused on building an asynchronous TCP chat server using Tokio, with an emphasis on concurrent client handling, message broadcasting, graceful shutdown, and integration testing.
+An asynchronous TCP chat server written in Rust using Tokio. This project explores asynchronous networking, concurrent client handling, and custom application-level protocol design.
 
 ## Overview
 
-Async TCP Chat Engine is a personal backend engineering project focused on asynchronous networking, concurrent connection handling, and low-level network communication in Rust.
+Async-TCP-Chat-Engine is an educational backend engineering project focused on building an asynchronous TCP server from the ground up.
+
+The project uses Tokio for asynchronous I/O and concurrent connection handling, with a custom text-based protocol for client-server communication.
 
 ## Technology Stack
 
 - **Language:** Rust
 - **Async Runtime:** Tokio
 - **Network Protocol:** TCP
+- **Buffer Management:** Bytes
+- **Build System:** Cargo
 
 ## Implemented Features
+
 - Asynchronous TCP server.
 - Concurrent handling of multiple client connections.
-- Echoes receiving data back to connected clients.
-- Track the number of active connections.
-- Supports the 'connections_count' administrative command.
+- Custom text-based application protocol.
+- Support for LF (`\n`) and CRLF (`\r\n`) frame delimiters.
+- `/set <message>` command for submitting chat messages.
+- `/get` command for requesting message history.
+- Error responses for invalid and unknown commands.
+- Maximum frame size validation (8192 bytes).
+- Active connection tracking.
+- Server-side `connections_count` administrative command.
+- Unit and integration tests.
+
+## Protocol
+
+The server uses a custom newline-delimited text protocol.
+
+### Supported Commands
+
+| Command | Description |
+|---|---|
+| `/set <message>` | Submits a message to the server. |
+| `/get` | Requests the message history. |
+
+### Frame Format
+
+- Messages are delimited by LF (`\n`) or CRLF (`\r\n`).
+- The maximum frame size is 8192 bytes.
+- Empty frames are ignored.
+- Invalid or unrecognized commands produce error responses.
+
+**Current limitations:**
+- Message broadcasting is not implemented yet.
+- Message history is not implemented yet. The `/get` command currently returns an empty history response.
+
+## Getting Started
+
+### Prerequisites
+
+- Rust toolchain (Cargo included).
+
+### Running the Server
+
+Clone the repository:
+
+```bash
+git clone https://github.com/skeliks/Async-TCP-Chat-Engine.git
+cd Async-TCP-Chat-Engine
+```
+
+Start the server:
+
+```bash
+cargo run
+```
+
+The server listens on:
+
+```text
+127.0.0.1:8080
+```
+
+### Connecting to the Server
+
+You can connect to the server using `netcat`:
+
+```bash
+nc 127.0.0.1 8080
+```
+
+After connecting, enter one of the supported protocol commands.
+
+## Project Structure
+
+```text
+src/
+├── lib.rs
+├── main.rs
+└── server/
+    ├── mod.rs
+    ├── listener.rs
+    ├── connection.rs
+    ├── connection/
+    │   └── tests.rs
+    ├── protocol.rs
+    └── protocol/
+        └── tests.rs
+```
+
+- `main.rs` — application entry point.
+- `lib.rs` — library crate entry point.
+- `server/mod.rs` — server module organization and public entry point.
+- `server/listener.rs` — TCP listener and incoming connection handling.
+- `server/connection.rs` — individual client connection handling.
+- `server/protocol.rs` — protocol framing, command recognition, and message processing.
 
 ## Project Goals
 
@@ -28,7 +122,16 @@ Async TCP Chat Engine is a personal backend engineering project focused on async
 
 ## Project Status
 
-Early development - core TCP server functionality implemented. More advanced features are planned.
+The initial TCP server, concurrent connection handling, custom application protocol, and initial unit and integration tests are implemented.
+
+Further development is planned:
+
+- Message broadcasting.
+- Extended server state and client management.
+- Improved disconnect handling.
+- Advanced task management.
+- Graceful shutdown.
+- Further error handling and logging.
 
 ## License
 
