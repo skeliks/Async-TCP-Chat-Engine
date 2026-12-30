@@ -8,6 +8,7 @@ tokio = { version = "1", features = [
     "macros",
     "rt-multi-thread",
     "net",
-    "io-util"
+    "io-util",
+    "sync"
 ] }
 bytes = "1.12.2"

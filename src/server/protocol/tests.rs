@@ -5,6 +5,7 @@ use std::io::ErrorKind;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf},
     net::{TcpListener, TcpStream},
+    sync::broadcast::Sender,
 };
 
 // -----------------------------------------------------------------------------
@@ -27,9 +28,11 @@ async fn process_until_close(
     writer: &mut WriteHalf<TcpStream>,
     buffer: &mut BytesMut,
     sender: &str,
+    chat_tx: &Sender<ChatMessage>,
 ) {
     loop {
-        match process_client_input(reader, writer, buffer, sender)
+        let read_result = read_frame(reader, buffer).await.unwrap();
+        match process_read_result(read_result, writer, sender, chat_tx)
             .await
             .unwrap()
         {
@@ -365,22 +368,20 @@ async fn detects_eof_without_received_data() {
 // -----------------------------------------------------------------------------
 
 #[tokio::test]
-async fn processes_set_command_and_sends_response() {
+async fn processes_set_command_and_publishes_message() {
     let (mut client, server) = create_tcp_pair().await;
     let (mut reader, mut writer) = tokio::io::split(server);
     let mut buffer = BytesMut::new();
+    let (chat_tx, mut chat_rx) = tokio::sync::broadcast::channel(16);
 
     client.write_all(b"/set Hello\n").await.unwrap();
     client.shutdown().await.unwrap();
 
-    process_until_close(&mut reader, &mut writer, &mut buffer, "User_1").await;
+    process_until_close(&mut reader, &mut writer, &mut buffer, "User_1", &chat_tx).await;
 
-    let expected = b"Message from: User_1. Content: Hello.\n";
-    let mut response = vec![0; expected.len()];
-
-    client.read_exact(&mut response).await.unwrap();
-
-    assert_eq!(response, expected);
+    let message = chat_rx.recv().await.unwrap();
+    assert_eq!(message.sender, "User_1");
+    assert_eq!(message.content, "Hello");
 }
 
 #[tokio::test]
@@ -388,11 +389,12 @@ async fn processes_unknown_command_and_sends_error() {
     let (mut client, server) = create_tcp_pair().await;
     let (mut reader, mut writer) = tokio::io::split(server);
     let mut buffer = BytesMut::new();
+    let (chat_tx, mut chat_rx) = tokio::sync::broadcast::channel(16);
 
     client.write_all(b"/unknown\n").await.unwrap();
     client.shutdown().await.unwrap();
 
-    process_until_close(&mut reader, &mut writer, &mut buffer, "User_1").await;
+    process_until_close(&mut reader, &mut writer, &mut buffer, "User_1", &chat_tx).await;
 
     let expected = b"Error: Unknown command received.\n";
     let mut response = vec![0; expected.len()];
@@ -400,6 +402,10 @@ async fn processes_unknown_command_and_sends_error() {
     client.read_exact(&mut response).await.unwrap();
 
     assert_eq!(response, expected);
+    assert!(matches!(
+        chat_rx.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
 }
 
 #[tokio::test]
@@ -407,11 +413,12 @@ async fn closes_connection_when_incomplete_frame_received_at_eof() {
     let (mut client, server) = create_tcp_pair().await;
     let (mut reader, mut writer) = tokio::io::split(server);
     let mut buffer = BytesMut::new();
+    let (chat_tx, _) = tokio::sync::broadcast::channel(16);
 
     client.write_all(b"/set incomplete").await.unwrap();
     client.shutdown().await.unwrap();
 
-    process_until_close(&mut reader, &mut writer, &mut buffer, "User_1").await;
+    process_until_close(&mut reader, &mut writer, &mut buffer, "User_1", &chat_tx).await;
 
     assert_eq!(&buffer[..], b"/set incomplete");
 }
@@ -421,6 +428,7 @@ async fn closes_connection_when_frame_exceeds_maximum_size() {
     let (mut client, server) = create_tcp_pair().await;
     let (mut reader, mut writer) = tokio::io::split(server);
     let mut buffer = BytesMut::new();
+    let (chat_tx, _) = tokio::sync::broadcast::channel(16);
 
     let oversized_frame = vec![b'a'; MAX_FRAME_SIZE + 1];
 
@@ -428,7 +436,8 @@ async fn closes_connection_when_frame_exceeds_maximum_size() {
     client.write_all(b"\n").await.unwrap();
 
     let result = loop {
-        match process_client_input(&mut reader, &mut writer, &mut buffer, "User_1")
+        let read_result = read_frame(&mut reader, &mut buffer).await.unwrap();
+        match process_read_result(read_result, &mut writer, "User_1", &chat_tx)
             .await
             .unwrap()
         {

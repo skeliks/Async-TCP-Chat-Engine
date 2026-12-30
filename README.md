@@ -23,6 +23,7 @@ The project uses Tokio for asynchronous I/O and concurrent connection handling, 
 - Custom text-based application protocol.
 - Support for LF (`\n`) and CRLF (`\r\n`) frame delimiters.
 - `/set <message>` command for submitting chat messages.
+- Live broadcast delivery of `/set` messages to all connected clients, including the sender.
 - `/get` command for requesting message history.
 - Error responses for invalid and unknown commands.
 - Maximum frame size validation (8192 bytes).
@@ -38,7 +39,7 @@ The server uses a custom newline-delimited text protocol.
 
 | Command | Description |
 |---|---|
-| `/set <message>` | Submits a message to the server. |
+| `/set <message>` | Sends a chat message to all currently connected clients. |
 | `/get` | Requests the message history. |
 
 ### Frame Format
@@ -49,8 +50,8 @@ The server uses a custom newline-delimited text protocol.
 - Invalid or unrecognized commands produce error responses.
 
 **Current limitations:**
-- Message broadcasting is not implemented yet.
 - Message history is not implemented yet. The `/get` command currently returns an empty history response.
+- Broadcasts are live-only; clients connecting later do not receive earlier messages.
 
 ## Getting Started
 
@@ -126,7 +127,7 @@ The initial TCP server, concurrent connection handling, custom application proto
 
 Further development is planned:
 
-- Message broadcasting.
+- Message history.
 - Extended server state and client management.
 - Improved disconnect handling.
 - Advanced task management.

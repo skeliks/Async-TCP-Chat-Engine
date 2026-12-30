@@ -15,7 +15,7 @@ use std::{
     },
     thread,
 };
-use tokio::net::TcpListener;
+use tokio::{net::TcpListener, sync::broadcast};
 
 /// Starts the TCP chat server.
 ///
@@ -62,9 +62,13 @@ pub(super) async fn run() -> io::Result<()> {
         }
     });
 
+    let (chat_tx, _) = broadcast::channel(1024);
+
     loop {
         let (stream, addr) = listener.accept().await?;
         let active_connections = Arc::clone(&active_connections);
+        let chat_tx = chat_tx.clone();
+        let chat_rx = chat_tx.subscribe();
         let user_number = next_user_id.fetch_add(1, Ordering::Relaxed) + 1;
         let username = format!("User_{user_number}");
 
@@ -72,7 +76,7 @@ pub(super) async fn run() -> io::Result<()> {
         println!("Client connected: {addr}");
 
         tokio::spawn(async move {
-            match handle_connection(stream, username).await {
+            match handle_connection(stream, username, chat_tx, chat_rx).await {
                 Ok(_) => println!("Client disconnected: {addr}"),
                 Err(err) => eprintln!("Client at {addr} disconnected with error: {err}"),
             }

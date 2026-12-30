@@ -22,15 +22,15 @@
 //!
 //! # Current limitations
 //!
-//! Message broadcasting and message history are not
-//! implemented yet. The `/get` command currently produces an empty
-//! history response. These features are planned for the broadcast stage.
+//! Message history is not implemented yet. The `/get` command
+//! currently produces an empty history response.
 
 use bytes::{Buf, BytesMut};
 use std::io::{Error, ErrorKind, Result};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf},
     net::TcpStream,
+    sync::broadcast::Sender,
 };
 
 pub(super) const MAX_FRAME_SIZE: usize = 8192;
@@ -49,12 +49,13 @@ enum Command {
 }
 
 /// Represents a chat message associated with a sender.
-struct ChatMessage {
+#[derive(Clone, Debug)]
+pub(super) struct ChatMessage {
     /// The username of the message sender.
-    sender: String,
+    pub(super) sender: String,
 
     /// The textual content of the message.
-    content: String,
+    pub(super) content: String,
 }
 
 impl ChatMessage {
@@ -241,7 +242,7 @@ fn parse_frames(buffer: &mut BytesMut) -> (Vec<BytesMut>, Option<Error>) {
 }
 
 /// Describes the result of reading and parsing TCP data.
-enum ReadFrameResult {
+pub(super) enum ReadFrameResult {
     /// One or more complete frames were extracted.
     ///
     /// May also contain an error if a subsequent frame was invalid.
@@ -269,7 +270,7 @@ enum ReadFrameResult {
 /// # Errors
 ///
 /// Returns an I/O error if reading from the TCP stream fails.
-async fn read_frame(
+pub(super) async fn read_frame(
     reader: &mut ReadHalf<TcpStream>,
     buffer: &mut BytesMut,
 ) -> Result<ReadFrameResult> {
@@ -331,17 +332,22 @@ pub(super) enum ProcessInputResult {
 ///
 /// Returns an I/O error if reading from the client or writing
 /// a response to the client fails.
-pub(super) async fn process_client_input(
-    reader: &mut ReadHalf<TcpStream>,
+pub(super) async fn process_read_result(
+    read_result: ReadFrameResult,
     writer: &mut WriteHalf<TcpStream>,
-    buffer: &mut BytesMut,
     sender: &str,
+    chat_tx: &Sender<ChatMessage>,
 ) -> Result<ProcessInputResult> {
-    match read_frame(reader, buffer).await? {
+    match read_result {
         ReadFrameResult::Frames { frames, error } => {
             for frame in frames {
                 let server_message = process_command(frame, sender);
-                server_message.send_to_client(writer).await?;
+                match server_message {
+                    ServerMessage::ChatMessage { content } => {
+                        let _ = chat_tx.send(content);
+                    }
+                    message => message.send_to_client(writer).await?,
+                }
             }
 
             if let Some(error) = error {
@@ -363,6 +369,20 @@ pub(super) async fn process_client_input(
 
         ReadFrameResult::Eof => Ok(ProcessInputResult::CloseConnection),
     }
+}
+
+/// Writes one broadcast chat message to the specified client.
+///
+/// # Errors
+///
+/// Returns an I/O error if writing to the TCP stream fails.
+pub(super) async fn send_chat_message(
+    message: ChatMessage,
+    writer: &mut WriteHalf<TcpStream>,
+) -> Result<()> {
+    ServerMessage::ChatMessage { content: message }
+        .send_to_client(writer)
+        .await
 }
 
 #[cfg(test)]

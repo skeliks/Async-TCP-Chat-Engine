@@ -5,7 +5,11 @@
 
 use crate::server::protocol;
 use bytes::BytesMut;
-use tokio::{io, net::TcpStream};
+use tokio::{
+    io,
+    net::TcpStream,
+    sync::broadcast::{Receiver, Sender, error::RecvError},
+};
 
 /// Handles an individual client TCP connection.
 ///
@@ -19,16 +23,36 @@ use tokio::{io, net::TcpStream};
 /// # Errors
 ///
 /// Returns an error if reading from or writing to the TCP stream fails.
-pub(super) async fn handle_connection(socket: TcpStream, username: String) -> io::Result<()> {
+pub(super) async fn handle_connection(
+    socket: TcpStream,
+    username: String,
+    chat_tx: Sender<protocol::ChatMessage>,
+    mut chat_rx: Receiver<protocol::ChatMessage>,
+) -> io::Result<()> {
     let (mut reader, mut writer) = io::split(socket);
     let mut buffer = BytesMut::with_capacity(protocol::MAX_FRAME_SIZE);
 
-    while let protocol::ProcessInputResult::Continue =
-        protocol::process_client_input(&mut reader, &mut writer, &mut buffer, &username).await?
-    {
-        // Continue processing incoming data.
+    loop {
+        tokio::select! {
+            result = protocol::read_frame(&mut reader, &mut buffer) => {
+                let result = result?;
+                if let protocol::ProcessInputResult::CloseConnection =
+                    protocol::process_read_result(result, &mut writer, &username, &chat_tx).await?
+                {
+                    return Ok(());
+                }
+            }
+            message = chat_rx.recv() => {
+                match message {
+                    Ok(message) => protocol::send_chat_message(message, &mut writer).await?,
+                    Err(RecvError::Lagged(skipped)) => {
+                        eprintln!("{username} missed {skipped} broadcast message(s)");
+                    }
+                    Err(RecvError::Closed) => return Ok(()),
+                }
+            }
+        }
     }
-    Ok(())
 }
 
 #[cfg(test)]
