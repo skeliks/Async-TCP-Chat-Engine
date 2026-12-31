@@ -23,16 +23,87 @@ async fn create_tcp_pair() -> (TcpStream, TcpStream) {
     (client, server)
 }
 
+#[test]
+fn does_not_save_message_when_broadcast_has_no_receivers() {
+    let (chat_tx, chat_rx) = tokio::sync::broadcast::channel(16);
+    drop(chat_rx);
+    let history = new_message_history();
+
+    broadcast_and_record(
+        &chat_tx,
+        &history,
+        ChatMessage {
+            sender: "User_1".to_owned(),
+            content: "Not delivered".to_owned(),
+        },
+    );
+
+    assert!(history.lock().unwrap().is_empty());
+}
+
+#[test]
+fn history_order_matches_broadcast_order_for_concurrent_messages() {
+    const THREADS: usize = 8;
+    const MESSAGES_PER_THREAD: usize = 100;
+
+    let (chat_tx, mut chat_rx) = tokio::sync::broadcast::channel(THREADS * MESSAGES_PER_THREAD);
+    let history = new_message_history();
+    let start = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
+
+    let tasks = (0..THREADS)
+        .map(|thread_id| {
+            let chat_tx = chat_tx.clone();
+            let history = history.clone();
+            let start = start.clone();
+
+            std::thread::spawn(move || {
+                start.wait();
+
+                for message_id in 0..MESSAGES_PER_THREAD {
+                    let message = ChatMessage {
+                        sender: format!("User_{thread_id}"),
+                        content: format!("message_{message_id}"),
+                    };
+
+                    broadcast_and_record(&chat_tx, &history, message);
+                }
+            })
+        })
+        .collect::<Vec<_>>();
+
+    for task in tasks {
+        task.join().unwrap();
+    }
+
+    let broadcast_order = (0..THREADS * MESSAGES_PER_THREAD)
+        .map(|_| {
+            let message = chat_rx.try_recv().unwrap();
+            (message.sender.clone(), message.content.clone())
+        })
+        .collect::<Vec<_>>();
+    let history_order = history
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|message| (message.sender.clone(), message.content.clone()))
+        .collect::<Vec<_>>();
+
+    assert_eq!(history_order, broadcast_order);
+}
+
 async fn process_until_close(
     reader: &mut ReadHalf<TcpStream>,
     writer: &mut WriteHalf<TcpStream>,
     buffer: &mut BytesMut,
     sender: &str,
-    chat_tx: &Sender<ChatMessage>,
+    chat_tx: &Sender<Arc<ChatMessage>>,
 ) {
+    let history = new_message_history();
+    let mut chat_rx = chat_tx.subscribe();
+
     loop {
         let read_result = read_frame(reader, buffer).await.unwrap();
-        match process_read_result(read_result, writer, sender, chat_tx)
+        match process_read_result(read_result, writer, sender, chat_tx, &mut chat_rx, &history)
             .await
             .unwrap()
         {
@@ -114,7 +185,7 @@ fn converts_set_command_to_chat_message() {
         content: "Hello".to_owned(),
     };
 
-    match command_to_server_message(command, "User_1") {
+    match command_to_server_message(command, "User_1", &new_message_history()) {
         ServerMessage::ChatMessage { content } => {
             assert_eq!(content.sender, "User_1");
             assert_eq!(content.content, "Hello");
@@ -125,7 +196,7 @@ fn converts_set_command_to_chat_message() {
 
 #[test]
 fn converts_get_command_to_empty_history() {
-    let message = command_to_server_message(Command::Get, "User_1");
+    let message = command_to_server_message(Command::Get, "User_1", &new_message_history());
 
     match message {
         ServerMessage::History { content } => {
@@ -136,8 +207,56 @@ fn converts_get_command_to_empty_history() {
 }
 
 #[test]
+fn converts_get_command_to_stored_history() {
+    let (chat_tx, _chat_rx) = tokio::sync::broadcast::channel(16);
+    let history = new_message_history();
+    broadcast_and_record(
+        &chat_tx,
+        &history,
+        ChatMessage {
+            sender: "User_1".to_owned(),
+            content: "Hello".to_owned(),
+        },
+    );
+
+    match command_to_server_message(Command::Get, "User_2", &history) {
+        ServerMessage::History { content } => {
+            assert_eq!(content.len(), 1);
+            assert_eq!(content[0].sender, "User_1");
+            assert_eq!(content[0].content, "Hello");
+        }
+        _ => panic!("Expected History"),
+    }
+}
+
+#[test]
+fn keeps_only_the_most_recent_history_messages() {
+    let (chat_tx, _chat_rx) = tokio::sync::broadcast::channel(MAX_HISTORY_MESSAGES + 1);
+    let history = new_message_history();
+
+    for index in 0..=MAX_HISTORY_MESSAGES {
+        broadcast_and_record(
+            &chat_tx,
+            &history,
+            ChatMessage {
+                sender: "User_1".to_owned(),
+                content: index.to_string(),
+            },
+        );
+    }
+
+    let messages = history.lock().unwrap();
+    assert_eq!(messages.len(), MAX_HISTORY_MESSAGES);
+    assert_eq!(messages.front().unwrap().content, "1");
+    assert_eq!(
+        messages.back().unwrap().content,
+        MAX_HISTORY_MESSAGES.to_string()
+    );
+}
+
+#[test]
 fn converts_unknown_command_to_error() {
-    let message = command_to_server_message(Command::Unknown, "User_1");
+    let message = command_to_server_message(Command::Unknown, "User_1", &new_message_history());
 
     assert!(matches!(message, ServerMessage::Error(_)));
 }
@@ -429,6 +548,8 @@ async fn closes_connection_when_frame_exceeds_maximum_size() {
     let (mut reader, mut writer) = tokio::io::split(server);
     let mut buffer = BytesMut::new();
     let (chat_tx, _) = tokio::sync::broadcast::channel(16);
+    let history = new_message_history();
+    let mut chat_rx = chat_tx.subscribe();
 
     let oversized_frame = vec![b'a'; MAX_FRAME_SIZE + 1];
 
@@ -437,9 +558,16 @@ async fn closes_connection_when_frame_exceeds_maximum_size() {
 
     let result = loop {
         let read_result = read_frame(&mut reader, &mut buffer).await.unwrap();
-        match process_read_result(read_result, &mut writer, "User_1", &chat_tx)
-            .await
-            .unwrap()
+        match process_read_result(
+            read_result,
+            &mut writer,
+            "User_1",
+            &chat_tx,
+            &mut chat_rx,
+            &history,
+        )
+        .await
+        .unwrap()
         {
             ProcessInputResult::Continue => continue,
             ProcessInputResult::CloseConnection => {

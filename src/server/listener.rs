@@ -26,6 +26,10 @@ use tokio::{
 /// Currently, the supported server command is
 /// `connections_count`.
 ///
+/// Each accepted connection receives a subscription to the shared broadcast
+/// channel and a handle to the same in-memory message history. The history is
+/// retained independently of individual connection lifetimes.
+///
 /// # Errors
 ///
 /// Returns an error if binding the TCP listener or accepting
@@ -61,42 +65,68 @@ pub(super) async fn run() -> io::Result<()> {
     });
 
     let (chat_tx, _) = broadcast::channel(1024);
+    let history = protocol::new_message_history();
 
     loop {
         let (stream, addr) = listener.accept().await?;
         let chat_tx = chat_tx.clone();
         let chat_rx = chat_tx.subscribe();
         let (client_id, username) = state.register_client(addr);
-        let client_state = Arc::clone(&state);
+        let client_history = Arc::clone(&history);
+        let client_context = ClientContext {
+            addr,
+            client_id,
+            state: Arc::clone(&state),
+        };
         println!("Client connected: {addr}");
 
         tokio::spawn(handle_client_connection(
             stream,
-            addr,
-            client_id,
             username,
             chat_tx,
             chat_rx,
-            client_state,
+            client_history,
+            client_context,
         ));
     }
 }
 
+/// Connection metadata needed to log and clean up a client task.
+struct ClientContext {
+    /// Remote address used in connection logs.
+    addr: SocketAddr,
+    /// ID of the client record to remove when its task ends.
+    client_id: ClientId,
+    /// Shared registry from which the client is removed on disconnect.
+    state: Arc<ServerState>,
+}
+
+/// Runs a connection handler and removes the client from shared state on exit.
+///
+/// Both a normal disconnect and a connection error lead to client cleanup.
+///
+/// # Parameters
+///
+/// * `stream` — Accepted TCP stream for the client.
+/// * `username` — Server-assigned identity for the client.
+/// * `chat_tx` — Shared broadcast sender for chat messages.
+/// * `chat_rx` — Subscription used to receive broadcast messages.
+/// * `history` — Shared message history available to this connection.
+/// * `context` — Address, registry, and ID needed for logging and cleanup.
 async fn handle_client_connection(
     stream: TcpStream,
-    addr: SocketAddr,
-    client_id: ClientId,
     username: String,
-    chat_tx: broadcast::Sender<protocol::ChatMessage>,
-    chat_rx: broadcast::Receiver<protocol::ChatMessage>,
-    state: Arc<ServerState>,
+    chat_tx: broadcast::Sender<Arc<protocol::ChatMessage>>,
+    chat_rx: broadcast::Receiver<Arc<protocol::ChatMessage>>,
+    history: protocol::SharedMessageHistory,
+    context: ClientContext,
 ) {
-    match handle_connection(stream, username, chat_tx, chat_rx).await {
-        Ok(()) => println!("Client disconnected: {addr}"),
-        Err(err) => eprintln!("Client at {addr} disconnected with error: {err}"),
+    match handle_connection(stream, username, chat_tx, chat_rx, history).await {
+        Ok(()) => println!("Client disconnected: {}", context.addr),
+        Err(err) => eprintln!("Client at {} disconnected with error: {err}", context.addr),
     }
 
-    state.remove_client(client_id);
+    context.state.remove_client(context.client_id);
 }
 
 #[cfg(test)]
@@ -117,14 +147,18 @@ mod tests {
         let (client_id, username) = state.register_client(addr);
         let (chat_tx, _) = broadcast::channel(16);
         let chat_rx = chat_tx.subscribe();
-        let task = tokio::spawn(handle_client_connection(
-            stream,
+        let context = ClientContext {
             addr,
             client_id,
+            state: Arc::clone(&state),
+        };
+        let task = tokio::spawn(handle_client_connection(
+            stream,
             username,
             chat_tx,
             chat_rx,
-            Arc::clone(&state),
+            protocol::new_message_history(),
+            context,
         ));
 
         drop(client);

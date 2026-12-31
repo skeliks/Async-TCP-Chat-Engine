@@ -1,4 +1,8 @@
 //! Shared state for connected chat clients.
+//!
+//! A single [`ServerState`] is shared across connection tasks. Client IDs are
+//! generated atomically, while the active-client registry is protected by a
+//! read-write lock so counts and registrations can be accessed concurrently.
 
 use std::{
     collections::HashMap,
@@ -10,6 +14,8 @@ use std::{
 };
 
 /// Unique identifier assigned to a client for one server run.
+///
+/// IDs start at `1` and increase for each accepted client registration.
 pub(super) type ClientId = u64;
 
 /// Metadata retained by the server while a client is connected.
@@ -39,6 +45,13 @@ impl ServerState {
     }
 
     /// Registers a client and returns its ID and assigned username.
+    ///
+    /// The generated username has the form `User_<id>`. The client's address
+    /// and username are stored until [`Self::remove_client`] is called.
+    ///
+    /// # Returns
+    ///
+    /// The newly assigned client ID and corresponding username.
     pub(super) fn register_client(&self, address: SocketAddr) -> (ClientId, String) {
         let client_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let username = format!("User_{client_id}");
@@ -58,6 +71,8 @@ impl ServerState {
     }
 
     /// Removes a client from the active registry.
+    ///
+    /// Removing an ID that is not present is a no-op.
     pub(super) fn remove_client(&self, client_id: ClientId) {
         let _ = self
             .clients
@@ -67,6 +82,8 @@ impl ServerState {
     }
 
     /// Returns the number of clients currently in the registry.
+    ///
+    /// A client remains counted until its connection task removes its record.
     pub(super) fn active_count(&self) -> usize {
         self.clients
             .read()

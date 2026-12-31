@@ -5,6 +5,7 @@
 
 use crate::server::protocol;
 use bytes::BytesMut;
+use std::sync::Arc;
 use tokio::{
     io,
     net::TcpStream,
@@ -16,9 +17,17 @@ use tokio::{
 /// Splits the TCP stream into read and write halves and repeatedly
 /// processes incoming data using the chat protocol.
 ///
-/// The function terminates when the client disconnects,
-/// an incomplete frame is received at EOF, or the protocol
-/// requests connection closure.
+/// The function terminates when the client disconnects, an incomplete frame
+/// is received at EOF, the protocol requests closure, or the broadcast channel
+/// closes.
+///
+/// # Parameters
+///
+/// * `socket` — Accepted TCP stream for this client.
+/// * `username` — Server-assigned identity used for messages and diagnostics.
+/// * `chat_tx` — Shared broadcast sender used to publish `/set` messages.
+/// * `chat_rx` — This connection's subscription for receiving broadcasts.
+/// * `history` — Shared bounded history used to process `/get` requests.
 ///
 /// # Errors
 ///
@@ -26,8 +35,9 @@ use tokio::{
 pub(super) async fn handle_connection(
     socket: TcpStream,
     username: String,
-    chat_tx: Sender<protocol::ChatMessage>,
-    mut chat_rx: Receiver<protocol::ChatMessage>,
+    chat_tx: Sender<Arc<protocol::ChatMessage>>,
+    mut chat_rx: Receiver<Arc<protocol::ChatMessage>>,
+    history: protocol::SharedMessageHistory,
 ) -> io::Result<()> {
     let (mut reader, mut writer) = io::split(socket);
     let mut buffer = BytesMut::with_capacity(protocol::MAX_FRAME_SIZE);
@@ -36,8 +46,15 @@ pub(super) async fn handle_connection(
         tokio::select! {
             result = protocol::read_frame(&mut reader, &mut buffer) => {
                 let result = result?;
-                if let protocol::ProcessInputResult::CloseConnection =
-                    protocol::process_read_result(result, &mut writer, &username, &chat_tx).await?
+                if let protocol::ProcessInputResult::CloseConnection = protocol::process_read_result(
+                    result,
+                    &mut writer,
+                    &username,
+                    &chat_tx,
+                    &mut chat_rx,
+                    &history,
+                )
+                .await?
                 {
                     return Ok(());
                 }

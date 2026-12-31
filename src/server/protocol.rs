@@ -20,21 +20,24 @@
 //! Each frame is limited to 8192 bytes.
 //! Incoming data is read in chunks of 1024 bytes.
 //!
-//! # Current limitations
-//!
-//! Message history is not implemented yet. The `/get` command
-//! currently produces an empty history response.
-
 use bytes::{Buf, BytesMut};
-use std::io::{Error, ErrorKind, Result};
+use std::{
+    collections::{HashSet, VecDeque},
+    io::{Error, ErrorKind, Result},
+    sync::{Arc, Mutex},
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf},
     net::TcpStream,
-    sync::broadcast::Sender,
+    sync::broadcast::{Receiver, Sender, error::TryRecvError},
 };
 
+/// Maximum number of payload bytes allowed in a single incoming frame.
 pub(super) const MAX_FRAME_SIZE: usize = 8192;
+/// Maximum number of bytes read from the TCP stream in one operation.
 const READ_CHUNK_SIZE: usize = 1024;
+/// Maximum number of recent messages retained in shared history.
+pub(super) const MAX_HISTORY_MESSAGES: usize = 1000;
 
 /// Represents a command received from a client.
 enum Command {
@@ -58,8 +61,22 @@ pub(super) struct ChatMessage {
     pub(super) content: String,
 }
 
+/// Message history shared by all active client connections.
+///
+/// The mutex protects the bounded queue while messages are appended or
+/// snapshotted for `/get` requests.
+pub(super) type SharedMessageHistory = Arc<Mutex<VecDeque<Arc<ChatMessage>>>>;
+
+/// Creates an empty, shared message history with capacity for the retention limit.
+pub(super) fn new_message_history() -> SharedMessageHistory {
+    Arc::new(Mutex::new(VecDeque::with_capacity(MAX_HISTORY_MESSAGES)))
+}
+
 impl ChatMessage {
-    /// Formats the chat message using the server's message format.
+    /// Formats the message as `Message from: <sender>. Content: <content>.`.
+    ///
+    /// The returned string ends with a newline so clients can read responses
+    /// using the same line-delimited framing as requests.
     fn format(&self) -> String {
         format!(
             "Message from: {}. Content: {}.\n",
@@ -73,10 +90,10 @@ enum ServerMessage {
     /// Contains a single chat message.
     ChatMessage { content: ChatMessage },
 
-    /// Contains a collection of chat messages.
-    History { content: Vec<ChatMessage> },
+    /// Contains a chronological snapshot of retained chat messages.
+    History { content: VecDeque<Arc<ChatMessage>> },
 
-    /// Contains an error description.
+    /// Contains the error description sent to the client.
     Error(String),
 }
 
@@ -96,8 +113,12 @@ impl ServerMessage {
             }
 
             Self::History { content } => {
-                for message in content {
-                    writer.write_all(message.format().as_bytes()).await?;
+                if content.is_empty() {
+                    writer.write_all(b"Message history is empty.\n").await?;
+                } else {
+                    for message in content {
+                        writer.write_all(message.format().as_bytes()).await?;
+                    }
                 }
             }
 
@@ -125,6 +146,10 @@ impl ServerMessage {
 ///
 /// Invalid UTF-8 data, malformed commands, and unknown commands
 /// produce [`Command::Unknown`].
+///
+/// # Parameters
+///
+/// * `frame` — Complete request frame, excluding its line delimiter.
 fn recognize_command(frame: &[u8]) -> Command {
     let Ok(frame) = std::str::from_utf8(frame) else {
         return Command::Unknown;
@@ -152,14 +177,20 @@ fn recognize_command(frame: &[u8]) -> Command {
 
 /// Converts a recognized command into a server message.
 ///
-/// The `sender` parameter identifies the client that submitted
-/// the command.
+/// A `/set` command becomes a chat message tagged with `sender`; `/get` gets a
+/// snapshot of the current history; and an invalid command becomes an error.
+/// The history lock is released after the snapshot is cloned.
 ///
-/// # Notes
+/// # Parameters
 ///
-/// The `/get` command currently produces an empty history.
-/// Message history will be implemented alongside broadcasting.
-fn command_to_server_message(command: Command, sender: &str) -> ServerMessage {
+/// * `command` — Parsed command to convert.
+/// * `sender` — Username of the client that submitted the command.
+/// * `history` — Shared message history used to fulfill `/get`.
+fn command_to_server_message(
+    command: Command,
+    sender: &str,
+    history: &SharedMessageHistory,
+) -> ServerMessage {
     match command {
         Command::Set { content } => ServerMessage::ChatMessage {
             content: ChatMessage {
@@ -167,9 +198,11 @@ fn command_to_server_message(command: Command, sender: &str) -> ServerMessage {
                 content,
             },
         },
-        // Message history will be implemented in the next stage.
         Command::Get => ServerMessage::History {
-            content: Vec::new(),
+            content: history
+                .lock()
+                .expect("Message history lock poisoned")
+                .clone(),
         },
         Command::Unknown => ServerMessage::Error("Unknown command received".to_owned()),
     }
@@ -247,7 +280,9 @@ pub(super) enum ReadFrameResult {
     ///
     /// May also contain an error if a subsequent frame was invalid.
     Frames {
+        /// Complete, non-empty frames extracted from the input buffer.
         frames: Vec<BytesMut>,
+        /// Frame-size error encountered after any frames in `frames`.
         error: Option<Error>,
     },
 
@@ -266,6 +301,11 @@ pub(super) enum ReadFrameResult {
 ///
 /// The function performs one asynchronous read operation.
 /// Incomplete frames remain in the provided buffer.
+///
+/// # Parameters
+///
+/// * `reader` — Read half of the client TCP stream.
+/// * `buffer` — Accumulates bytes that do not yet form a complete frame.
 ///
 /// # Errors
 ///
@@ -301,13 +341,40 @@ pub(super) async fn read_frame(
     }
 }
 
-/// Processes a complete frame received from a client.
+/// Publishes a chat message and records it only when the broadcast succeeds.
 ///
-/// Recognizes the command and converts it into a server message
-/// using the provided sender identifier.
-fn process_command(frame: BytesMut, sender: &str) -> ServerMessage {
-    let command = recognize_command(&frame);
-    command_to_server_message(command, sender)
+/// The history lock is held across publication and insertion so concurrent
+/// publishers appear in history in the same order as they enter the broadcast
+/// channel. If there are no broadcast receivers, the message is not retained.
+///
+/// # Parameters
+///
+/// * `chat_tx` — Broadcast channel used to publish the message.
+/// * `history` — Shared bounded history to update after successful publication.
+/// * `message` — Message to publish and, on success, retain.
+fn broadcast_and_record(
+    chat_tx: &Sender<Arc<ChatMessage>>,
+    history: &SharedMessageHistory,
+    message: ChatMessage,
+) {
+    let mut messages = history.lock().expect("Message history lock poisoned");
+    let message = Arc::new(message);
+    if chat_tx.send(Arc::clone(&message)).is_ok() {
+        append_to_history(&mut messages, message);
+    }
+}
+
+/// Appends a message to history, evicting the oldest entry at the limit.
+///
+/// # Parameters
+///
+/// * `messages` — Queue to update; its caller must hold the history lock.
+/// * `message` — Message to append as the newest entry.
+fn append_to_history(messages: &mut VecDeque<Arc<ChatMessage>>, message: Arc<ChatMessage>) {
+    if messages.len() == MAX_HISTORY_MESSAGES {
+        messages.pop_front();
+    }
+    messages.push_back(message);
 }
 
 /// Describes whether the connection should continue processing
@@ -328,6 +395,20 @@ pub(super) enum ProcessInputResult {
 /// 3. Sends the resulting server messages to the client.
 /// 4. Handles invalid frames and connection termination.
 ///
+/// Chat messages are sent through the broadcast channel rather than written
+/// directly to the submitting connection. A successfully published message is
+/// added to shared history as part of the same serialized operation.
+///
+/// # Parameters
+///
+/// * `read_result` — Result of the latest socket read and frame extraction.
+/// * `writer` — Client stream half used for direct protocol responses.
+/// * `sender` — Username associated with the connection.
+/// * `chat_tx` — Broadcast channel for successfully submitted chat messages.
+/// * `chat_rx` — This connection's broadcast subscription, used to suppress
+///   queued copies already included in a `/get` response.
+/// * `history` — Shared history used by `/get` and successful `/set` messages.
+///
 /// # Errors
 ///
 /// Returns an I/O error if reading from the client or writing
@@ -336,15 +417,27 @@ pub(super) async fn process_read_result(
     read_result: ReadFrameResult,
     writer: &mut WriteHalf<TcpStream>,
     sender: &str,
-    chat_tx: &Sender<ChatMessage>,
+    chat_tx: &Sender<Arc<ChatMessage>>,
+    chat_rx: &mut Receiver<Arc<ChatMessage>>,
+    history: &SharedMessageHistory,
 ) -> Result<ProcessInputResult> {
     match read_result {
         ReadFrameResult::Frames { frames, error } => {
             for frame in frames {
-                let server_message = process_command(frame, sender);
+                let command = recognize_command(&frame);
+                let server_message = if matches!(&command, Command::Get) {
+                    let (content, pending_messages) =
+                        snapshot_history_and_drain_broadcasts(chat_rx, history, sender);
+                    for message in pending_messages {
+                        send_chat_message(message, writer).await?;
+                    }
+                    ServerMessage::History { content }
+                } else {
+                    command_to_server_message(command, sender, history)
+                };
                 match server_message {
                     ServerMessage::ChatMessage { content } => {
-                        let _ = chat_tx.send(content);
+                        broadcast_and_record(chat_tx, history, content);
                     }
                     message => message.send_to_client(writer).await?,
                 }
@@ -371,18 +464,53 @@ pub(super) async fn process_read_result(
     }
 }
 
+/// Takes a history snapshot and removes its queued broadcast copies from the receiver.
+///
+/// The history lock serializes this operation with message publication. Queued
+/// messages that are no longer retained in history are returned for delivery
+/// before the snapshot, while messages represented in the snapshot are omitted
+/// from the live queue to prevent duplicate delivery.
+fn snapshot_history_and_drain_broadcasts(
+    chat_rx: &mut Receiver<Arc<ChatMessage>>,
+    history: &SharedMessageHistory,
+    sender: &str,
+) -> (VecDeque<Arc<ChatMessage>>, Vec<Arc<ChatMessage>>) {
+    let messages = history.lock().expect("Message history lock poisoned");
+    let retained_messages = messages.iter().map(Arc::as_ptr).collect::<HashSet<_>>();
+    let mut pending_messages = Vec::new();
+
+    loop {
+        match chat_rx.try_recv() {
+            Ok(message) => {
+                if !retained_messages.contains(&Arc::as_ptr(&message)) {
+                    pending_messages.push(message);
+                }
+            }
+            Err(TryRecvError::Lagged(skipped)) => {
+                eprintln!("{sender} missed {skipped} broadcast message(s)");
+            }
+            Err(TryRecvError::Empty | TryRecvError::Closed) => break,
+        }
+    }
+
+    (messages.clone(), pending_messages)
+}
+
 /// Writes one broadcast chat message to the specified client.
+///
+/// # Parameters
+///
+/// * `message` — Message received from the broadcast channel.
+/// * `writer` — Client stream half to receive the formatted message.
 ///
 /// # Errors
 ///
 /// Returns an I/O error if writing to the TCP stream fails.
 pub(super) async fn send_chat_message(
-    message: ChatMessage,
+    message: Arc<ChatMessage>,
     writer: &mut WriteHalf<TcpStream>,
 ) -> Result<()> {
-    ServerMessage::ChatMessage { content: message }
-        .send_to_client(writer)
-        .await
+    writer.write_all(message.format().as_bytes()).await
 }
 
 #[cfg(test)]

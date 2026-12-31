@@ -23,8 +23,9 @@ The project uses Tokio for asynchronous I/O and concurrent connection handling, 
 - Custom text-based application protocol.
 - Support for LF (`\n`) and CRLF (`\r\n`) frame delimiters.
 - `/set <message>` command for submitting chat messages.
-- Live broadcast delivery of `/set` messages to all connected clients, including the sender.
+- Live broadcast delivery of `/set` messages to connected clients, including the sender; a client whose receiver lags may miss a broadcast.
 - `/get` command for requesting message history.
+- In-memory history of the latest 1,000 chat messages, shared across clients.
 - Error responses for invalid and unknown commands.
 - Maximum frame size validation (8192 bytes).
 - Shared server state for connected clients, including unique client IDs and connection metadata.
@@ -40,8 +41,8 @@ The server uses a custom newline-delimited text protocol.
 
 | Command | Description |
 |---|---|
-| `/set <message>` | Sends a chat message to all currently connected clients. |
-| `/get` | Requests the message history. |
+| `/set <message>` | Publishes a chat message to the broadcast channel and records it in history when the channel accepts it; individual clients may miss a broadcast if their receivers lag. |
+| `/get` | Sends retained history to the requesting client in chronological order, or an empty-history response. |
 
 ### Frame Format
 
@@ -50,9 +51,13 @@ The server uses a custom newline-delimited text protocol.
 - Empty frames are ignored.
 - Invalid or unrecognized commands produce error responses.
 
+### Message History
+
+Message history is shared by all client connections while the server is running. It retains up to the latest 1,000 messages; when the limit is reached, the oldest message is removed to make room for a new one. A `/set` message is added once after the broadcast channel accepts it, so messages are not saved when there are no broadcast receivers. Each `/set` submission is a separate history entry, even when its content matches an earlier submission. `/get` returns retained messages from oldest to newest, or `Message history is empty.` when no messages have been saved. To avoid delivering the same published message twice when a `/get` snapshot and queued live broadcasts overlap, the requesting connection suppresses only that message's queued broadcast copy; separate identical submissions remain distinct.
+
 **Current limitations:**
-- Message history is not implemented yet. The `/get` command currently returns an empty history response.
-- Broadcasts are live-only; clients connecting later do not receive earlier messages.
+- Message history is in-memory only and is lost when the server stops.
+- Broadcasts are live-only; clients connecting later do not receive earlier messages unless they request `/get`.
 
 ## Getting Started
 
@@ -130,8 +135,6 @@ The initial TCP server, concurrent connection handling, custom application proto
 
 Further development is planned:
 
-- Message history.
-- Improved disconnect handling.
 - Advanced task management.
 - Graceful shutdown.
 - Further error handling and logging.

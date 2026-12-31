@@ -1,19 +1,31 @@
 use super::{handle_connection, protocol};
-use std::io;
+use std::{io, sync::Arc};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
     sync::broadcast::{self, Sender},
     task::JoinHandle,
+    time::{Duration, timeout},
 };
 
 fn spawn_connection(
     server: TcpStream,
     username: String,
-    chat_tx: Sender<protocol::ChatMessage>,
+    chat_tx: Sender<Arc<protocol::ChatMessage>>,
+) -> JoinHandle<io::Result<()>> {
+    spawn_connection_with_history(server, username, chat_tx, protocol::new_message_history())
+}
+
+fn spawn_connection_with_history(
+    server: TcpStream,
+    username: String,
+    chat_tx: Sender<Arc<protocol::ChatMessage>>,
+    history: protocol::SharedMessageHistory,
 ) -> JoinHandle<io::Result<()>> {
     let chat_rx = chat_tx.subscribe();
-    tokio::spawn(async move { handle_connection(server, username, chat_tx, chat_rx).await })
+    tokio::spawn(
+        async move { handle_connection(server, username, chat_tx, chat_rx, history).await },
+    )
 }
 
 #[tokio::test]
@@ -261,6 +273,92 @@ async fn broadcasts_messages_from_concurrent_senders_to_all_clients() {
 }
 
 #[tokio::test]
+async fn get_returns_messages_submitted_by_another_client() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let (client1, server1) = tokio::join!(TcpStream::connect(addr), listener.accept());
+    let mut client1 = BufReader::new(client1.unwrap());
+    let (server1, _) = server1.unwrap();
+    let (client2, server2) = tokio::join!(TcpStream::connect(addr), listener.accept());
+    let mut client2 = BufReader::new(client2.unwrap());
+    let (server2, _) = server2.unwrap();
+
+    let (chat_tx, _) = broadcast::channel(16);
+    let history = protocol::new_message_history();
+    let server_task1 = spawn_connection_with_history(
+        server1,
+        "User_1".to_owned(),
+        chat_tx.clone(),
+        history.clone(),
+    );
+    let server_task2 =
+        spawn_connection_with_history(server2, "User_2".to_owned(), chat_tx, history.clone());
+
+    client1
+        .get_mut()
+        .write_all(b"/set Hello history\n")
+        .await
+        .unwrap();
+    let expected = "Message from: User_1. Content: Hello history.\n";
+    let mut message = String::new();
+    client1.read_line(&mut message).await.unwrap();
+    assert_eq!(message, expected);
+    message.clear();
+    client2.read_line(&mut message).await.unwrap();
+    assert_eq!(message, expected);
+    assert_eq!(history.lock().unwrap().len(), 1);
+
+    client2.get_mut().write_all(b"/get\n").await.unwrap();
+    message.clear();
+    client2.read_line(&mut message).await.unwrap();
+    assert_eq!(message, expected);
+
+    drop(client1);
+    drop(client2);
+    server_task1.await.unwrap().unwrap();
+    server_task2.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn pipelined_sets_and_get_keep_distinct_identical_messages_without_redelivery() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (client, server) = tokio::join!(TcpStream::connect(addr), listener.accept());
+    let mut client = BufReader::new(client.unwrap());
+    let (server, _) = server.unwrap();
+    let (chat_tx, _) = broadcast::channel(16);
+    let server_task = spawn_connection(server, "User_1".to_owned(), chat_tx);
+
+    client
+        .get_mut()
+        .write_all(b"/set Hello\n/set Hello\n/get\n")
+        .await
+        .unwrap();
+
+    let expected = "Message from: User_1. Content: Hello.\n";
+    for _ in 0..2 {
+        let mut response = String::new();
+        timeout(Duration::from_secs(1), client.read_line(&mut response))
+            .await
+            .expect("server did not respond")
+            .unwrap();
+        assert_eq!(response, expected);
+    }
+
+    let mut response = String::new();
+    assert!(
+        timeout(Duration::from_millis(100), client.read_line(&mut response))
+            .await
+            .is_err(),
+        "history entries were delivered again from the broadcast queue"
+    );
+
+    drop(client);
+    server_task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn continues_broadcasting_after_receiver_lags() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -271,16 +369,16 @@ async fn continues_broadcasting_after_receiver_lags() {
     let (chat_tx, _) = broadcast::channel(1);
     let chat_rx = chat_tx.subscribe();
     chat_tx
-        .send(protocol::ChatMessage {
+        .send(Arc::new(protocol::ChatMessage {
             sender: "User_2".to_owned(),
             content: "Old message one".to_owned(),
-        })
+        }))
         .unwrap();
     chat_tx
-        .send(protocol::ChatMessage {
+        .send(Arc::new(protocol::ChatMessage {
             sender: "User_2".to_owned(),
             content: "Old message two".to_owned(),
-        })
+        }))
         .unwrap();
 
     let server_task = tokio::spawn(handle_connection(
@@ -288,6 +386,7 @@ async fn continues_broadcasting_after_receiver_lags() {
         "User_1".to_owned(),
         chat_tx.clone(),
         chat_rx,
+        protocol::new_message_history(),
     ));
 
     client.get_mut().write_all(b"/unknown\n").await.unwrap();
@@ -301,10 +400,10 @@ async fn continues_broadcasting_after_receiver_lags() {
     }
 
     chat_tx
-        .send(protocol::ChatMessage {
+        .send(Arc::new(protocol::ChatMessage {
             sender: "User_2".to_owned(),
             content: "After lag".to_owned(),
-        })
+        }))
         .unwrap();
 
     let expected = "Message from: User_2. Content: After lag.\n";
