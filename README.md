@@ -27,7 +27,8 @@ The project uses Tokio for asynchronous I/O and concurrent connection handling, 
 - `/get` command for requesting message history.
 - Error responses for invalid and unknown commands.
 - Maximum frame size validation (8192 bytes).
-- Active connection tracking.
+- Shared server state for connected clients, including unique client IDs and connection metadata.
+- Active client counting through the shared client registry.
 - Server-side `connections_count` administrative command.
 - Unit and integration tests.
 
@@ -103,8 +104,9 @@ src/
     ├── connection/
     │   └── tests.rs
     ├── protocol.rs
-    └── protocol/
-        └── tests.rs
+    ├── protocol/
+    │   └── tests.rs
+    └── state.rs
 ```
 
 - `main.rs` — application entry point.
@@ -113,6 +115,7 @@ src/
 - `server/listener.rs` — TCP listener and incoming connection handling.
 - `server/connection.rs` — individual client connection handling.
 - `server/protocol.rs` — protocol framing, command recognition, and message processing.
+- `server/state.rs` — shared registry of connected clients and active-client count.
 
 ## Project Goals
 
@@ -128,7 +131,6 @@ The initial TCP server, concurrent connection handling, custom application proto
 Further development is planned:
 
 - Message history.
-- Extended server state and client management.
 - Improved disconnect handling.
 - Advanced task management.
 - Graceful shutdown.

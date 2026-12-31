@@ -1,27 +1,26 @@
 //! Implements the TCP server listener.
 //!
 //! This module accepts incoming client connections, assigns
-//! unique usernames, tracks active connections, and spawns
-//! asynchronous tasks to handle individual clients.
+//! unique usernames, registers clients in shared server state,
+//! and spawns asynchronous tasks to handle individual clients.
 //!
 //! Server commands are read from standard input.
 
 use crate::server::connection::handle_connection;
-use std::{
-    io,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
-    thread,
+use crate::server::protocol;
+use crate::server::state::{ClientId, ServerState};
+use std::{io, net::SocketAddr, sync::Arc, thread};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    sync::broadcast,
 };
-use tokio::{net::TcpListener, sync::broadcast};
 
 /// Starts the TCP chat server.
 ///
 /// Binds the listener to `127.0.0.1:8080`, accepts incoming
-/// connections, assigns usernames, and spawns a separate
-/// asynchronous task for each client.
+/// connections, assigns each client an ID and username, and spawns
+/// a separate asynchronous task for each client. Client records are
+/// removed from shared server state when their connection task ends.
 ///
 /// A dedicated thread handles commands received from stdin.
 /// Currently, the supported server command is
@@ -33,9 +32,8 @@ use tokio::{net::TcpListener, sync::broadcast};
 /// an incoming connection fails.
 pub(super) async fn run() -> io::Result<()> {
     let listener = TcpListener::bind("127.0.0.1:8080").await?;
-    let active_connections = Arc::new(AtomicUsize::new(0));
-    let connection_counter = Arc::clone(&active_connections);
-    let next_user_id = Arc::new(AtomicUsize::new(0));
+    let state = Arc::new(ServerState::new());
+    let command_state = Arc::clone(&state);
 
     thread::spawn(move || {
         loop {
@@ -49,7 +47,7 @@ pub(super) async fn run() -> io::Result<()> {
                     match command {
                         "connections_count" => println!(
                             "Current number of connections: {}",
-                            connection_counter.load(Ordering::Relaxed)
+                            command_state.active_count()
                         ),
                         _ => println!("Unknown command: {command}"),
                     }
@@ -66,22 +64,72 @@ pub(super) async fn run() -> io::Result<()> {
 
     loop {
         let (stream, addr) = listener.accept().await?;
-        let active_connections = Arc::clone(&active_connections);
         let chat_tx = chat_tx.clone();
         let chat_rx = chat_tx.subscribe();
-        let user_number = next_user_id.fetch_add(1, Ordering::Relaxed) + 1;
-        let username = format!("User_{user_number}");
-
-        active_connections.fetch_add(1, Ordering::Relaxed);
+        let (client_id, username) = state.register_client(addr);
+        let client_state = Arc::clone(&state);
         println!("Client connected: {addr}");
 
-        tokio::spawn(async move {
-            match handle_connection(stream, username, chat_tx, chat_rx).await {
-                Ok(_) => println!("Client disconnected: {addr}"),
-                Err(err) => eprintln!("Client at {addr} disconnected with error: {err}"),
-            }
+        tokio::spawn(handle_client_connection(
+            stream,
+            addr,
+            client_id,
+            username,
+            chat_tx,
+            chat_rx,
+            client_state,
+        ));
+    }
+}
 
-            active_connections.fetch_sub(1, Ordering::Relaxed);
-        });
+async fn handle_client_connection(
+    stream: TcpStream,
+    addr: SocketAddr,
+    client_id: ClientId,
+    username: String,
+    chat_tx: broadcast::Sender<protocol::ChatMessage>,
+    chat_rx: broadcast::Receiver<protocol::ChatMessage>,
+    state: Arc<ServerState>,
+) {
+    match handle_connection(stream, username, chat_tx, chat_rx).await {
+        Ok(()) => println!("Client disconnected: {addr}"),
+        Err(err) => eprintln!("Client at {addr} disconnected with error: {err}"),
+    }
+
+    state.remove_client(client_id);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn removes_client_from_shared_state_after_disconnect() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = listener.local_addr().unwrap();
+        let client_connection = TcpStream::connect(server_addr);
+        let server_connection = listener.accept();
+        let (client, server) = tokio::join!(client_connection, server_connection);
+        let client = client.unwrap();
+        let (stream, addr) = server.unwrap();
+
+        let state = Arc::new(ServerState::new());
+        let (client_id, username) = state.register_client(addr);
+        let (chat_tx, _) = broadcast::channel(16);
+        let chat_rx = chat_tx.subscribe();
+        let task = tokio::spawn(handle_client_connection(
+            stream,
+            addr,
+            client_id,
+            username,
+            chat_tx,
+            chat_rx,
+            Arc::clone(&state),
+        ));
+
+        drop(client);
+        task.await.unwrap();
+
+        assert_eq!(state.active_count(), 0);
     }
 }
