@@ -73,15 +73,12 @@ pub(super) fn new_message_history() -> SharedMessageHistory {
 }
 
 impl ChatMessage {
-    /// Formats the message as `Message from: <sender>. Content: <content>.`.
+    /// Formats the message as `Message from: <sender>. Content: <content>`.
     ///
     /// The returned string ends with a newline so clients can read responses
     /// using the same line-delimited framing as requests.
     fn format(&self) -> String {
-        format!(
-            "Message from: {}. Content: {}.\n",
-            self.sender, self.content
-        )
+        format!("Message from: {}. Content: {}\n", self.sender, self.content)
     }
 }
 
@@ -114,7 +111,7 @@ impl ServerMessage {
 
             Self::History { content } => {
                 if content.is_empty() {
-                    writer.write_all(b"Message history is empty.\n").await?;
+                    writer.write_all(b"Message history is empty\n").await?;
                 } else {
                     for message in content {
                         writer.write_all(message.format().as_bytes()).await?;
@@ -123,7 +120,7 @@ impl ServerMessage {
             }
 
             Self::Error(error) => {
-                let response = format!("Error: {error}.\n");
+                let response = format!("Error: {error}\n");
                 writer.write_all(response.as_bytes()).await?;
             }
         }

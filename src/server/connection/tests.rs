@@ -49,7 +49,7 @@ async fn handles_set_command_over_tcp() {
     // Act
     client.write_all(b"/set Hello\n").await.unwrap();
 
-    let expected = b"Message from: User_1. Content: Hello.\n";
+    let expected = b"Message from: User_1. Content: Hello\n";
     let mut response = vec![0; expected.len()];
 
     client.read_exact(&mut response).await.unwrap();
@@ -83,7 +83,7 @@ async fn sends_error_for_unknown_command_over_tcp() {
     // Act
     client.write_all(b"/unknown\n").await.unwrap();
 
-    let expected = b"Error: Unknown command received.\n";
+    let expected = b"Error: Unknown command received\n";
     let mut response = vec![0; expected.len()];
 
     client.read_exact(&mut response).await.unwrap();
@@ -173,7 +173,7 @@ async fn closes_connection_when_frame_exceeds_maximum_size() {
     client.read_to_end(&mut response).await.unwrap();
 
     // Assert
-    let expected = b"Error: Frame exceeds maximum size.\n";
+    let expected = b"Error: Frame exceeds maximum size\n";
     assert_eq!(response, expected);
 
     server_task.await.unwrap().unwrap();
@@ -202,7 +202,7 @@ async fn broadcasts_set_command_to_sender_and_idle_clients() {
 
     client1.write_all(b"/set Hello everyone\n").await.unwrap();
 
-    let expected = b"Message from: User_1. Content: Hello everyone.\n";
+    let expected = b"Message from: User_1. Content: Hello everyone\n";
     let mut response1 = vec![0; expected.len()];
     let mut response2 = vec![0; expected.len()];
     client1.read_exact(&mut response1).await.unwrap();
@@ -243,8 +243,8 @@ async fn broadcasts_messages_from_concurrent_senders_to_all_clients() {
     write2.unwrap();
 
     let expected = vec![
-        "Message from: User_1. Content: First!.\n".to_owned(),
-        "Message from: User_2. Content: Second.\n".to_owned(),
+        "Message from: User_1. Content: First!\n".to_owned(),
+        "Message from: User_2. Content: Second\n".to_owned(),
     ];
     let mut received1 = Vec::new();
     let mut received2 = Vec::new();
@@ -300,7 +300,7 @@ async fn get_returns_messages_submitted_by_another_client() {
         .write_all(b"/set Hello history\n")
         .await
         .unwrap();
-    let expected = "Message from: User_1. Content: Hello history.\n";
+    let expected = "Message from: User_1. Content: Hello history\n";
     let mut message = String::new();
     client1.read_line(&mut message).await.unwrap();
     assert_eq!(message, expected);
@@ -336,7 +336,7 @@ async fn pipelined_sets_and_get_keep_distinct_identical_messages_without_redeliv
         .await
         .unwrap();
 
-    let expected = "Message from: User_1. Content: Hello.\n";
+    let expected = "Message from: User_1. Content: Hello\n";
     for _ in 0..2 {
         let mut response = String::new();
         timeout(Duration::from_secs(1), client.read_line(&mut response))
@@ -394,7 +394,7 @@ async fn continues_broadcasting_after_receiver_lags() {
         let mut response = String::new();
         let bytes_read = client.read_line(&mut response).await.unwrap();
         assert_ne!(bytes_read, 0, "connection closed before the error response");
-        if response == "Error: Unknown command received.\n" {
+        if response == "Error: Unknown command received\n" {
             break;
         }
     }
@@ -406,7 +406,7 @@ async fn continues_broadcasting_after_receiver_lags() {
         }))
         .unwrap();
 
-    let expected = "Message from: User_2. Content: After lag.\n";
+    let expected = "Message from: User_2. Content: After lag\n";
     loop {
         let mut message = String::new();
         let bytes_read = client.read_line(&mut message).await.unwrap();

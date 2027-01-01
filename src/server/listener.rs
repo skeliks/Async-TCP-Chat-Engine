@@ -2,25 +2,29 @@
 //!
 //! This module accepts incoming client connections, assigns
 //! unique usernames, registers clients in shared server state,
-//! and spawns asynchronous tasks to handle individual clients.
+//! and supervises a bounded set of asynchronous client tasks.
 //!
 //! Server commands are read from standard input.
 
 use crate::server::connection::handle_connection;
 use crate::server::protocol;
 use crate::server::state::{ClientId, ServerState};
-use std::{io, net::SocketAddr, sync::Arc, thread};
+use std::{future::Future, io, net::SocketAddr, sync::Arc, thread};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::broadcast,
+    task::{JoinError, JoinSet},
 };
+
+/// Maximum number of client connection tasks supervised at once.
+const MAX_CLIENT_TASKS: usize = 1024;
 
 /// Starts the TCP chat server.
 ///
 /// Binds the listener to `127.0.0.1:8080`, accepts incoming
-/// connections, assigns each client an ID and username, and spawns
-/// a separate asynchronous task for each client. Client records are
-/// removed from shared server state when their connection task ends.
+/// connections, assigns each client an ID and username, and supervises
+/// a bounded set of asynchronous client tasks. Client records are removed
+/// when their task ends, including when a task is aborted or panics.
 ///
 /// A dedicated thread handles commands received from stdin.
 /// Currently, the supported server command is
@@ -32,8 +36,8 @@ use tokio::{
 ///
 /// # Errors
 ///
-/// Returns an error if binding the TCP listener or accepting
-/// an incoming connection fails.
+/// Returns an error if binding the TCP listener, accepting an incoming
+/// connection, or receiving the shutdown signal fails.
 pub(super) async fn run() -> io::Result<()> {
     let listener = TcpListener::bind("127.0.0.1:8080").await?;
     let state = Arc::new(ServerState::new());
@@ -67,52 +71,139 @@ pub(super) async fn run() -> io::Result<()> {
     let (chat_tx, _) = broadcast::channel(1024);
     let history = protocol::new_message_history();
 
-    loop {
-        let (stream, addr) = listener.accept().await?;
-        let chat_tx = chat_tx.clone();
-        let chat_rx = chat_tx.subscribe();
-        let (client_id, username) = state.register_client(addr);
-        let client_history = Arc::clone(&history);
-        let client_context = ClientContext {
-            addr,
-            client_id,
-            state: Arc::clone(&state),
-        };
-        println!("Client connected: {addr}");
+    run_listener(
+        listener,
+        state,
+        chat_tx,
+        history,
+        tokio::signal::ctrl_c(),
+        MAX_CLIENT_TASKS,
+    )
+    .await
+}
 
-        tokio::spawn(handle_client_connection(
-            stream,
-            username,
-            chat_tx,
-            chat_rx,
-            client_history,
-            client_context,
-        ));
+async fn run_listener<F>(
+    listener: TcpListener,
+    state: Arc<ServerState>,
+    chat_tx: broadcast::Sender<Arc<protocol::ChatMessage>>,
+    history: protocol::SharedMessageHistory,
+    shutdown: F,
+    max_client_tasks: usize,
+) -> io::Result<()>
+where
+    F: Future<Output = io::Result<()>>,
+{
+    assert!(max_client_tasks > 0);
+    let mut shutdown = Box::pin(shutdown);
+    let mut client_tasks = JoinSet::new();
+
+    loop {
+        tokio::select! {
+            signal_result = &mut shutdown => {
+                println!("Server shutdown requested; aborting active client tasks");
+                shutdown_client_tasks(&mut client_tasks).await;
+                signal_result?;
+                return Ok(());
+            }
+            accepted = listener.accept(), if client_tasks.len() < max_client_tasks => {
+                let (stream, addr) = match accepted {
+                    Ok(connection) => connection,
+                    Err(error) => {
+                        eprintln!("Failed to accept a client connection: {error}");
+                        shutdown_client_tasks(&mut client_tasks).await;
+                        return Err(error);
+                    }
+                };
+                let chat_tx = chat_tx.clone();
+                let chat_rx = chat_tx.subscribe();
+                let (client_id, username) = state.register_client(addr);
+                let client_history = Arc::clone(&history);
+                let client_context = ClientContext {
+                    client_id,
+                    state: Arc::clone(&state),
+                };
+                println!("Client connected: {addr}");
+
+                client_tasks.spawn(async move {
+                    let result = handle_client_connection(
+                        stream,
+                        username,
+                        chat_tx,
+                        chat_rx,
+                        client_history,
+                        client_context,
+                    ).await;
+                    ClientTaskResult { addr, client_id, result }
+                });
+            }
+            Some(task_result) = client_tasks.join_next(), if !client_tasks.is_empty() => {
+                report_client_task_result(task_result);
+            }
+        }
     }
 }
 
-/// Connection metadata needed to log and clean up a client task.
-struct ClientContext {
-    /// Remote address used in connection logs.
+async fn shutdown_client_tasks(client_tasks: &mut JoinSet<ClientTaskResult>) {
+    client_tasks.abort_all();
+    while let Some(task_result) = client_tasks.join_next().await {
+        report_client_task_result(task_result);
+    }
+}
+
+struct ClientTaskResult {
     addr: SocketAddr,
-    /// ID of the client record to remove when its task ends.
+    client_id: ClientId,
+    result: io::Result<()>,
+}
+
+fn report_client_task_result(task_result: Result<ClientTaskResult, JoinError>) {
+    match task_result {
+        Ok(ClientTaskResult {
+            addr,
+            client_id,
+            result: Ok(()),
+        }) => {
+            println!(
+                "Client disconnected without errors:\nClient:\naddress: {addr}\nID: {client_id}"
+            );
+        }
+        Ok(ClientTaskResult {
+            addr,
+            client_id,
+            result: Err(error),
+        }) => {
+            eprintln!(
+                "Client connection failed:\nClient:\naddress: {addr}\nID: {client_id}\nError: {error}"
+            );
+        }
+        Err(error) if error.is_panic() => {
+            eprintln!("Client task panicked: {error}");
+        }
+        Err(error) if error.is_cancelled() => {
+            println!("Client task was cancelled");
+        }
+        Err(error) => {
+            eprintln!("Client task failed: {error}");
+        }
+    }
+}
+
+/// Metadata and cleanup guard owned by one client task.
+struct ClientContext {
+    /// ID of the client record to remove when this task ends.
     client_id: ClientId,
     /// Shared registry from which the client is removed on disconnect.
     state: Arc<ServerState>,
 }
 
-/// Runs a connection handler and removes the client from shared state on exit.
-///
-/// Both a normal disconnect and a connection error lead to client cleanup.
-///
-/// # Parameters
-///
-/// * `stream` — Accepted TCP stream for the client.
-/// * `username` — Server-assigned identity for the client.
-/// * `chat_tx` — Shared broadcast sender for chat messages.
-/// * `chat_rx` — Subscription used to receive broadcast messages.
-/// * `history` — Shared message history available to this connection.
-/// * `context` — Address, registry, and ID needed for logging and cleanup.
+impl Drop for ClientContext {
+    fn drop(&mut self) {
+        self.state.remove_client(self.client_id);
+    }
+}
+
+/// Runs a connection handler. The owned context removes the client from shared
+/// state on normal completion, connection error, panic, or task cancellation.
 async fn handle_client_connection(
     stream: TcpStream,
     username: String,
@@ -120,50 +211,11 @@ async fn handle_client_connection(
     chat_rx: broadcast::Receiver<Arc<protocol::ChatMessage>>,
     history: protocol::SharedMessageHistory,
     context: ClientContext,
-) {
-    match handle_connection(stream, username, chat_tx, chat_rx, history).await {
-        Ok(()) => println!("Client disconnected: {}", context.addr),
-        Err(err) => eprintln!("Client at {} disconnected with error: {err}", context.addr),
-    }
-
-    context.state.remove_client(context.client_id);
+) -> io::Result<()> {
+    let result = handle_connection(stream, username, chat_tx, chat_rx, history).await;
+    drop(context);
+    result
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn removes_client_from_shared_state_after_disconnect() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let server_addr = listener.local_addr().unwrap();
-        let client_connection = TcpStream::connect(server_addr);
-        let server_connection = listener.accept();
-        let (client, server) = tokio::join!(client_connection, server_connection);
-        let client = client.unwrap();
-        let (stream, addr) = server.unwrap();
-
-        let state = Arc::new(ServerState::new());
-        let (client_id, username) = state.register_client(addr);
-        let (chat_tx, _) = broadcast::channel(16);
-        let chat_rx = chat_tx.subscribe();
-        let context = ClientContext {
-            addr,
-            client_id,
-            state: Arc::clone(&state),
-        };
-        let task = tokio::spawn(handle_client_connection(
-            stream,
-            username,
-            chat_tx,
-            chat_rx,
-            protocol::new_message_history(),
-            context,
-        ));
-
-        drop(client);
-        task.await.unwrap();
-
-        assert_eq!(state.active_count(), 0);
-    }
-}
+mod tests;

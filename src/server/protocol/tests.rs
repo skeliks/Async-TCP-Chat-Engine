@@ -515,7 +515,7 @@ async fn processes_unknown_command_and_sends_error() {
 
     process_until_close(&mut reader, &mut writer, &mut buffer, "User_1", &chat_tx).await;
 
-    let expected = b"Error: Unknown command received.\n";
+    let expected = b"Error: Unknown command received\n";
     let mut response = vec![0; expected.len()];
 
     client.read_exact(&mut response).await.unwrap();
@@ -578,7 +578,7 @@ async fn closes_connection_when_frame_exceeds_maximum_size() {
 
     assert!(matches!(result, ProcessInputResult::CloseConnection));
 
-    let expected = b"Error: Frame exceeds maximum size.\n";
+    let expected = b"Error: Frame exceeds maximum size\n";
     let mut response = vec![0; expected.len()];
 
     client.read_exact(&mut response).await.unwrap();
